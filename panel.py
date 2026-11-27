@@ -2,6 +2,8 @@
 import ipaddress
 import os
 import shutil
+import base64
+import ssl
 import socket
 import struct
 import threading
@@ -535,26 +537,42 @@ SESSIONS: dict[str, dict[str, Any]] = {}
 FAILURES: dict[str, tuple[list[float], float]] = {}
 HEALTH = {'failed': False, 'message': ''}
 NFT = '''table inet dnshijack {
+    set doh4 {
+        type ipv4_addr
+        elements = { 8.8.8.8, 8.8.4.4, 1.1.1.1, 1.0.0.1, 9.9.9.9, 149.112.112.112,
+                     94.140.14.14, 94.140.15.15, 208.67.222.222, 208.67.220.220 }
+    }
+    set doh6 {
+        type ipv6_addr
+        elements = { 2001:4860:4860::8888, 2001:4860:4860::8844, 2606:4700:4700::1111,
+                     2606:4700:4700::1001, 2620:fe::fe, 2620:fe::9, 2a10:50c0::ad1:ff,
+                     2a10:50c0::ad2:ff }
+    }
     chain pre {
         type nat hook prerouting priority dstnat; policy accept;
         meta l4proto { tcp, udp } th dport 53 redirect to :5353
+        meta l4proto tcp th dport 853 redirect to :8853
+        ip daddr @doh4 meta l4proto tcp th dport 443 redirect to :8443
+        ip6 daddr @doh6 meta l4proto tcp th dport 443 redirect to :8443
     }
     chain out {
         type nat hook output priority dstnat; policy accept;
         oifname != "lo" meta mark != 0x444e53 meta l4proto { tcp, udp } th dport 53 redirect to :5353
+        oifname != "lo" meta mark != 0x444e53 meta l4proto tcp th dport 853 redirect to :8853
+        oifname != "lo" meta mark != 0x444e53 ip daddr @doh4 meta l4proto tcp th dport 443 redirect to :8443
     }
     chain out6 {
         type nat hook output priority dstnat - 1; policy accept;
         oifname != "lo" meta mark != 0x444e53 meta l4proto { tcp, udp } th dport 53 counter dnat ip6 to [::1]:5353
+        oifname != "lo" meta mark != 0x444e53 meta l4proto tcp th dport 853 redirect to :8853
+        oifname != "lo" meta mark != 0x444e53 ip6 daddr @doh6 meta l4proto tcp th dport 443 redirect to :8443
     }
-    chain forward853 {
+    chain fwd853 {
         type filter hook forward priority 0; policy accept;
-        tcp dport 853 reject with tcp reset
         udp dport 853 drop
     }
-    chain output853 {
+    chain out853 {
         type filter hook output priority 0; policy accept;
-        oifname != "lo" tcp dport 853 reject with tcp reset
         oifname != "lo" udp dport 853 drop
     }
 }'''
@@ -1228,6 +1246,270 @@ form{display:inline-block;margin:0}
 @media(max-width:760px){body{flex-direction:column}aside{width:100%;height:auto;position:static;display:flex;flex-wrap:wrap;align-items:center;gap:4px}aside h1{margin-right:8px}aside a{padding:6px 10px}main{padding:14px}}
 """
 
+# ---------- 加密 DNS 攔截(DoT 853 / DoH 443) ----------
+# 設計:DoT 全部重導向到內建終結器;DoH 只重導向已知 DoH 伺服器 IP(集合見 NFT),
+# SNI 分流器對 DoH 主機名解 TLS 並回答 /dns-query,其餘流量原樣透傳(pinned 應用不受影響)。
+# 客戶端信任本面板 CA → 解密回答;不信任 → 連線失敗並回落 :53(仍被攔截)。
+CA_DIR = BASE / 'ca'
+DOH_HOSTS = {x.strip().lower() for x in os.environ.get('DNSPANEL_DOH_HOSTS', '').split(',') if x.strip()} or {
+    'dns.google', 'dns.google.com', 'cloudflare-dns.com', '1dot1dot1dot1.cloudflare-dns.com',
+    'mozilla.cloudflare-dns.com', 'dns.quad9.net', 'dns.nextdns.io', 'doh.opendns.com',
+    'doh.cleanbrowsing.org', 'dns.adguard-dns.com', 'dns.adguard.com', 'doh.pub',
+    'dns.alidns.com', 'doh.aliyun.com',
+}
+ENC_STATS = {'dot': 0, 'doh': 0}
+ENC_ENABLED = os.environ.get('DNSPANEL_ENC', '1') == '1'
+_cert_cache: dict[str, tuple[str, str]] = {}
+
+def ensure_ca():
+    """生成面板 CA 與伺服器金鑰(冪等;檔案已存在則沿用)。"""
+    if DRY: return
+    crt, key, skey = CA_DIR / 'ca.crt', CA_DIR / 'ca.key', CA_DIR / 'server.key'
+    if crt.exists() and key.exists() and skey.exists(): return
+    CA_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(CA_DIR, 0o700)
+    run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '3650',
+         '-keyout', str(key), '-out', str(crt), '-subj', '/CN=DNS-web Local CA/O=DNS-web',
+         '-addext', 'basicConstraints=critical,CA:TRUE',
+         '-addext', 'keyUsage=critical,keyCertSign,cRLSign'])
+    if not skey.exists():
+        run(['openssl', 'genrsa', '-out', str(skey), '2048'])
+    os.chmod(key, 0o600); os.chmod(skey, 0o600)
+
+def _san(sni):
+    try:
+        ipaddress.ip_address(sni); return 'IP:' + sni
+    except ValueError:
+        return 'DNS:' + sni
+
+def cert_for(sni):
+    """為 SNI 動態簽發證書(快取於 CA_DIR/certs);回傳 (cert, key) 路徑。"""
+    sni = (sni or 'localhost').lower().strip('.')[:100]
+    if sni in _cert_cache: return _cert_cache[sni]
+    if DRY: return ('', '')
+    ensure_ca()
+    safe = re.sub(r'[^a-z0-9.\-]', '_', sni)
+    crt = CA_DIR / 'certs' / (safe + '.crt')
+    key = CA_DIR / 'server.key'
+    if not crt.exists():
+        certs = CA_DIR / 'certs'; certs.mkdir(parents=True, exist_ok=True)
+        csr, ext = certs / (safe + '.csr'), certs / (safe + '.ext')
+        ext.write_text('subjectAltName=%s\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n' % _san(sni))
+        try:
+            run(['openssl', 'req', '-new', '-key', str(key), '-out', str(csr), '-subj', '/CN=' + sni])
+            run(['openssl', 'x509', '-req', '-in', str(csr), '-CA', str(CA_DIR / 'ca.crt'),
+                 '-CAkey', str(CA_DIR / 'ca.key'), '-CAcreateserial', '-days', '825',
+                 '-extfile', str(ext), '-out', str(crt)])
+        finally:
+            csr.unlink(missing_ok=True); ext.unlink(missing_ok=True)
+    pair = (str(crt), str(key))
+    _cert_cache[sni] = pair
+    return pair
+
+def parse_sni(data):
+    """從 TLS ClientHello 位元組提取 SNI;不是 ClientHello 或解析失敗回 None。"""
+    try:
+        if len(data) < 5 or data[0] != 0x16: return None
+        pos = 5
+        if data[pos] != 1: return None
+        pos += 4 + 2 + 32
+        sid_len = data[pos]; pos += 1 + sid_len
+        cs_len = struct.unpack_from('!H', data, pos)[0]; pos += 2 + cs_len
+        cm_len = data[pos]; pos += 1 + cm_len
+        ext_total = struct.unpack_from('!H', data, pos)[0]; pos += 2
+        end = min(len(data), pos + ext_total)
+        while pos + 4 <= end:
+            etype, elen = struct.unpack_from('!HH', data, pos); pos += 4
+            if pos + elen > end: return None
+            if etype == 0:
+                nlen = struct.unpack_from('!H', data, pos + 3)[0]
+                return data[pos + 5:pos + 5 + nlen].decode('ascii', 'replace').lower()
+            pos += elen
+        return None
+    except (IndexError, struct.error):
+        return None
+
+def local_resolve(packet):
+    """把封包餵給本面板的解析鏈(5353),回傳回應位元組。"""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(4)
+        s.sendto(packet, ('127.0.0.1', 5353))
+        return s.recv(65535)
+
+def _log_enc(route, packet, logger):
+    try: name, qtype, _, _ = parse_question(packet)
+    except ValueError: name, qtype = '-', '-'
+    try: logger.info('%s %s %s %s', '127.0.0.1', name, qtype, route)
+    except Exception: pass
+
+class DoTHandler(socketserver.BaseRequestHandler):
+    """DNS over TLS 終結:解 TLS → 解析 DNS-over-TCP 框架 → 本面板解析。"""
+    def handle(self):
+        sock = self.request
+        sock.settimeout(10)
+        try:
+            head = sock.recv(4096, socket.MSG_PEEK)
+            sni = parse_sni(head) or 'localhost'
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(*cert_for(sni))
+            def cb(sslsock, server_name, _ctx):
+                if server_name:
+                    try: sslsock.context.load_cert_chain(*cert_for(server_name))
+                    except Exception: pass
+            ctx.sni_callback = cb
+            conn = ctx.wrap_socket(sock, server_side=True)
+        except (OSError, ssl.SSLError):
+            return
+        with conn:
+            conn.settimeout(10)
+            while True:
+                try:
+                    size = struct.unpack('!H', recv_exact(conn, 2))[0]
+                    packet = recv_exact(conn, size)
+                    answer = local_resolve(packet)
+                    conn.sendall(struct.pack('!H', len(answer)) + answer)
+                    ENC_STATS['dot'] += 1
+                    _log_enc('dot', packet, self.server.logger)
+                except (OSError, ValueError, ConnectionError):
+                    return
+
+class DoHHandler(socketserver.BaseRequestHandler):
+    """443 SNI 分流:DoH 主機名 → 解 TLS 回答 /dns-query;其他 → 原樣透傳(不碰 TLS)。"""
+    def handle(self):
+        sock = self.request
+        sock.settimeout(10)
+        try:
+            head = sock.recv(4096, socket.MSG_PEEK)
+            sni = parse_sni(head) if head[:1] == b'\x16' else None
+        except OSError:
+            return
+        if sni not in DOH_HOSTS:
+            return self._relay(sock)
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.set_alpn_protocols(['http/1.1'])
+            ctx.load_cert_chain(*cert_for(sni))
+            conn = ctx.wrap_socket(sock, server_side=True)
+        except (OSError, ssl.SSLError):
+            return
+        with conn:
+            conn.settimeout(10)
+            try: self._http(conn, sni)
+            except (OSError, ValueError, ConnectionError): pass
+
+    def _relay(self, sock):
+        """非 DoH 的 443 流量:連回原目的位址原樣轉發(不中斷 pinning 應用)。"""
+        try:
+            dst = original_destination(sock)
+            if not dst:
+                record_health_event('relay: 取不到原始目的位址(SO_ORIGINAL_DST 失敗)')
+                return
+            up = socket.socket(dst[0], socket.SOCK_STREAM)
+            up.settimeout(10)
+            try: up.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 0x444e53)  # 出站不再被重導向
+            except (AttributeError, OSError): pass
+            up.connect(dst[1])
+            def pump(a, b):
+                try:
+                    while True:
+                        data = a.recv(65536)
+                        if not data: break
+                        b.sendall(data)
+                except OSError: pass
+                finally:
+                    try: b.shutdown(socket.SHUT_WR)
+                    except OSError: pass
+            t = threading.Thread(target=pump, args=(sock, up), daemon=True)
+            t.start()
+            pump(up, sock)
+            t.join(timeout=5)
+            up.close()
+        except OSError as error:
+            record_health_event('relay 失敗:%s' % error)
+
+    def _http(self, conn, sni):
+        """極簡 HTTP/1.1:處理 POST/GET /dns-query(application/dns-message)。"""
+        buf = b''
+        while b'\r\n\r\n' not in buf:
+            chunk = conn.recv(4096)
+            if not chunk: return
+            buf += chunk
+            if len(buf) > 65536: return
+        head, _, rest = buf.partition(b'\r\n\r\n')
+        lines = head.decode('latin-1').split('\r\n')
+        try: method, target, _ver = lines[0].split(' ', 2)
+        except ValueError: return
+        headers = {}
+        for line in lines[1:]:
+            k, _, v = line.partition(':')
+            headers[k.strip().lower()] = v.strip()
+        path, _, query = target.partition('?')
+        if path != '/dns-query':
+            conn.sendall(b'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+            return
+        if method == 'POST':
+            try: length = int(headers.get('content-length', '0'))
+            except ValueError: length = 0
+            if length <= 0 or length > 65535: return
+            body = rest
+            while len(body) < length:
+                chunk = conn.recv(length - len(body))
+                if not chunk: return
+                body += chunk
+            packet = body[:length]
+        elif method == 'GET':
+            params = parse_qs(query)
+            raw = params.get('dns', [''])[0]
+            if not raw: return
+            pad = '=' * (-len(raw) % 4)
+            packet = base64.urlsafe_b64decode(raw + pad)
+        else:
+            conn.sendall(b'HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+            return
+        answer = local_resolve(packet)
+        ENC_STATS['doh'] += 1
+        _log_enc('doh', packet, self.server.logger)
+        conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: '
+                     + str(len(answer)).encode() + b'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n' + answer)
+
+def original_destination(sock):
+    """取回 REDIRECT 前的目的位址(SO_ORIGINAL_DST)。"""
+    try:
+        raw = sock.getsockopt(socket.SOL_IP, 80, 16)
+        port = struct.unpack('!H', raw[2:4])[0]
+        return (socket.AF_INET, (socket.inet_ntoa(raw[4:8]), port))
+    except OSError:
+        pass
+    try:
+        raw = sock.getsockopt(socket.IPPROTO_IPV6, 80, 28)
+        port = struct.unpack('!H', raw[2:4])[0]
+        return (socket.AF_INET6, (socket.inet_ntop(socket.AF_INET6, raw[8:24]), port, 0, 0))
+    except OSError:
+        return None
+
+class _EncTCPServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+def start_enc_servers(logger):
+    """啟動 DoT(8853)與 DoH(8443)監聽;僅綁 loopback(nft REDIRECT 落點)。"""
+    if not ENC_ENABLED: return []
+    servers = []
+    try:
+        ensure_ca()
+    except Exception as error:
+        logging.error('CA 生成失敗,加密 DNS 攔截停用:%s', error)
+        return []
+    for port, handler in ((8853, DoTHandler), (8443, DoHHandler)):
+        try:
+            srv = _EncTCPServer(('127.0.0.1', port), handler)
+            srv.logger = logger
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            servers.append(srv)
+        except OSError as error:
+            logging.error('加密 DNS 監聽 %d 失敗:%s', port, error)
+    return servers
+
 def status_snapshot(tail_lines=50):
     try: status = nsd_status_text()
     except subprocess.CalledProcessError as e: status = e.stderr or e.stdout or '未運行'
@@ -1243,6 +1525,7 @@ def status_snapshot(tail_lines=50):
     return {'nsd': status.strip().splitlines()[-1] if status.strip() else 'unknown', 'nsd_ok': nsd_ok,
             'hijack': enabled, 'health_failed': bool(HEALTH['failed']), 'autodisabled': auto_disabled,
             'message': HEALTH.get('message', ''), 'desired': hijack_desired(),
+            'enc': dict(ENC_STATS),
             'zones': len(zone_names()), 'cache': cache_stats, 'acl': _acl_spec, 'log': tail}
 
 def layout(body, nav="status", flash=None, flash_kind="info"):
@@ -1281,6 +1564,8 @@ async function refreshStatus(){
     if(c){ c.textContent = (s.cache||{}).size + ' 條';
       const hint = document.getElementById('st-cache-hint');
       if(hint) hint.textContent = '命中 ' + (s.cache||{}).hits + ' / 未中 ' + (s.cache||{}).misses; }
+    const e = document.getElementById('st-enc');
+    if(e && s.enc) e.textContent = 'DoT ' + s.enc.dot + ' · DoH ' + s.enc.doh;
   }catch(e){}
 }
 setInterval(refreshStatus, 10000);
@@ -1380,6 +1665,15 @@ class Web(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == '/login':
             self.send_page(login_page(), raw=True); return
+        if path == '/ca.crt':
+            try:
+                data = (CA_DIR / 'ca.crt').read_bytes()
+            except OSError:
+                self.send_page('CA 尚未生成', 404); return
+            self.send_response(200); self.send_header('Content-Type', 'application/x-x509-ca-cert')
+            self.send_header('Content-Disposition', 'attachment; filename="dnspanel-ca.crt"')
+            self.send_header('Content-Length', str(len(data))); self.send_header('Cache-Control', 'no-store')
+            self.end_headers(); self.wfile.write(data); return
         session = self.session()
         if not session: self.send_response(303); self.send_header('Location','/login'); self.end_headers(); return
         try:
@@ -1397,6 +1691,7 @@ class Web(BaseHTTPRequestHandler):
                 body += '<div class="grid">'
                 body += '<div class="card stat"><div class="k">自訂區域</div><div class="v" id="st-zones">' + str(snap['zones']) + ' 個</div></div>'
                 body += '<div class="card stat"><div class="k">轉發快取</div><div class="v" id="st-cache">' + str(snap['cache'].get('size', 0)) + ' 條</div><div class="hint" id="st-cache-hint">命中 ' + str(snap['cache'].get('hits', 0)) + ' / 未中 ' + str(snap['cache'].get('misses', 0)) + '</div></div>'
+                body += '<div class="card stat"><div class="k">加密 DNS 攔截</div><div class="v" id="st-enc">DoT ' + str(snap['enc'].get('dot', 0)) + ' · DoH ' + str(snap['enc'].get('doh', 0)) + '</div><div class="hint">CA 下載:<a href="/ca.crt" style="color:var(--acc)">ca.crt</a>(裝入信任庫後加密查詢可解密回答)</div></div>'
                 body += '</div>'
                 body += '<div class="card">' + f + '<span class="hint">ACL:' + esc(snap['acl']) + ' · 攔截非 loopback 明文 53 埠；DoH(443) 不在範圍。攔截狀態會被記住（重啟/自修復後自動恢復）；首次需手動啟用。</span></div>'
                 body += '<h2>最近查詢 <span class="hint">(10 秒局部刷新)</span> <a href="/log" style="font-size:13px;color:var(--acc)">📜 完整日誌 →</a></h2><pre id="qlog">' + esc('\n'.join(snap['log'])) + '</pre>'
@@ -1545,6 +1840,7 @@ def main():
         except Exception as e:
             HEALTH['message'] = '還原攔截失敗(將持續自動重試):' + str(e)
             record_health_event(HEALTH['message'])
+    start_enc_servers(logger)
     threading.Thread(target=healthcheck, daemon=True).start()
     threading.Thread(target=session_sweeper, daemon=True).start()
     try: ThreadingHTTPServer((args.listen, 9553), Web).serve_forever()

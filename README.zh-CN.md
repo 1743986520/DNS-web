@@ -20,6 +20,10 @@
 - **自修复** —— 拦截状态会被记住：启用后面板重启、健康自修复都会自动恢复拦截（不需手动重开）。
   健康检查失败时先自修复（进程内重建 proxy、自动补载 nft 规则），连续修复无效才暂时停用；
   健康恢复后会自动把拦截补回来。来源 ACL 默认仅私网，永不变成开放解析器。
+- **加密 DNS 拦截** —— DoT（853）重定向到内置终结器；DoH 仅对已知 DoH 服务器 IP 重定向，
+  并按 SNI 分流：DoH 主机名解 TLS 并在 `/dns-query` 回答，其余流量原样透传（pinned 应用不受影响）。
+  信任面板 CA（`/ca.crt` 下载）的客户端可获得解密回答；不信任者连接失败自动回落 :53，仍被拦截。
+  `DNSPANEL_ENC=0` 可关闭。
 - **多发行版原生安装** —— Ubuntu/Debian（实测）、Alpine（实测）、Arch（实测）、
   RHEL 系与 openSUSE（提供软件包路径），另有 Docker 模式后备。
 
@@ -70,6 +74,8 @@ sh uninstall.sh
 | `DNSPANEL_PORT53` | 未设 | `1` = 同时监听 127.0.0.1:53 / [::1]:53 |
 | `DNSPANEL_EXTRA_UDP` | 未设 | 额外 UDP 绑定地址（如 docker bridge 网关） |
 | `DNSPANEL_PBKDF2_ITERS` | `310000` | 密码哈希迭代数（旧配置自动兼容） |
+| `DNSPANEL_ENC` | `1` | 加密 DNS（DoT/DoH）拦截开关 |
+| `DNSPANEL_DOH_HOSTS` | 内置清单 | 逗号分隔的 DoH 主机名清单 |
 
 ## Docker 模式
 

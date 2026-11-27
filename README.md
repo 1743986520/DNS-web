@@ -22,6 +22,11 @@ management panel, response cache and multi-distro installer.
   trigger an in-process proxy rebuild and automatic nft-rule reload first; interception is
   only paused after repeated failed repairs — and comes back on its own when health recovers.
   Source ACL stays private-only by default (never an open resolver).
+- **Encrypted DNS interception** — DoT (853) is redirected to a built-in terminator; DoH is
+  redirected only for known DoH server IPs and split by SNI: DoH hostnames get TLS terminated
+  and answered at `/dns-query`, everything else is relayed untouched (pinned apps unaffected).
+  Clients that trust the panel CA (download at `/ca.crt`) get decrypted answers; clients that
+  don't simply fail over to plain :53 — still intercepted. `DNSPANEL_ENC=0` disables it.
 - **Multi-distro native install** — Ubuntu/Debian (tested), Alpine (tested), Arch (tested),
   RHEL-family & openSUSE (package paths provided), plus a Docker mode fallback.
 
@@ -72,6 +77,8 @@ at loopback keeps working even while interception is disabled or the panel resta
 | `DNSPANEL_PORT53` | unset | `1` = also listen on 127.0.0.1:53 / [::1]:53 |
 | `DNSPANEL_EXTRA_UDP` | unset | Extra UDP bind IPs (e.g. docker bridge gateway) |
 | `DNSPANEL_PBKDF2_ITERS` | `310000` | Password hash iterations (legacy configs auto-compatible) |
+| `DNSPANEL_ENC` | `1` | Encrypted-DNS (DoT/DoH) interception on/off |
+| `DNSPANEL_DOH_HOSTS` | built-in list | Comma-separated DoH hostnames to terminate |
 
 ## Docker mode
 

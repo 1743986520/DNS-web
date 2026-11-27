@@ -113,21 +113,21 @@ case "$PKG" in
   apt)
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y -qq python3 nsd nftables dnsutils curl
+    apt-get install -y -qq python3 nsd nftables dnsutils curl openssl
     ;;
   dnf|yum)
     "$PKG" install -y -q epel-release 2>/dev/null || true   # nsd 在 EPEL(RHEL/CentOS)
-    "$PKG" install -y -q python3 nsd nftables bind-utils curl
+    "$PKG" install -y -q python3 nsd nftables bind-utils curl openssl
     ;;
   apk)
-    apk add --no-cache python3 nsd nsd-openrc nftables nftables-openrc bind-tools curl \
-      || (sed -i 's/^https/http/' /etc/apk/repositories && apk add --no-cache python3 nsd nsd-openrc nftables nftables-openrc bind-tools curl)
+    apk add --no-cache python3 nsd nsd-openrc nftables nftables-openrc bind-tools curl openssl \
+      || (sed -i 's/^https/http/' /etc/apk/repositories && apk add --no-cache python3 nsd nsd-openrc nftables nftables-openrc bind-tools curl openssl)
     ;;
   pacman)
-    pacman -Sy --noconfirm --needed python nsd nftables bind curl
+    pacman -Sy --noconfirm --needed python nsd nftables bind curl openssl
     ;;
   zypper)
-    zypper --non-interactive install python3 nsd nftables bind-utils curl
+    zypper --non-interactive install python3 nsd nftables bind-utils curl openssl
     ;;
   *)
     echo "未識別的發行版:請手動安裝 python3 nsd nftables dig curl 後重跑" >&2
