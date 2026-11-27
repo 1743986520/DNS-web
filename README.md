@@ -26,7 +26,8 @@ management panel, response cache and multi-distro installer.
   redirected only for known DoH server IPs and split by SNI: DoH hostnames get TLS terminated
   and answered at `/dns-query`, everything else is relayed untouched (pinned apps unaffected).
   Clients that trust the panel CA (download at `/ca.crt`) get decrypted answers; clients that
-  don't simply fail over to plain :53 — still intercepted. `DNSPANEL_ENC=0` disables it.
+  don't simply fail over to plain :53 — still intercepted. Toggle it live from the panel
+  (state is remembered across restarts); `DNSPANEL_ENC=0` sets the default off.
 - **Multi-distro native install** — Ubuntu/Debian (tested), Alpine (tested), Arch (tested),
   RHEL-family & openSUSE (package paths provided), plus a Docker mode fallback.
 

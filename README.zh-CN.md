@@ -23,7 +23,7 @@
 - **加密 DNS 拦截** —— DoT（853）重定向到内置终结器；DoH 仅对已知 DoH 服务器 IP 重定向，
   并按 SNI 分流：DoH 主机名解 TLS 并在 `/dns-query` 回答，其余流量原样透传（pinned 应用不受影响）。
   信任面板 CA（`/ca.crt` 下载）的客户端可获得解密回答；不信任者连接失败自动回落 :53，仍被拦截。
-  `DNSPANEL_ENC=0` 可关闭。
+  面板上可即时开关（状态跨重启记住）；`DNSPANEL_ENC=0` 可把默认设为关。
 - **多发行版原生安装** —— Ubuntu/Debian（实测）、Alpine（实测）、Arch（实测）、
   RHEL 系与 openSUSE（提供软件包路径），另有 Docker 模式后备。
 

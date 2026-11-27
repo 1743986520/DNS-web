@@ -536,8 +536,7 @@ LOCK = threading.RLock()
 SESSIONS: dict[str, dict[str, Any]] = {}
 FAILURES: dict[str, tuple[list[float], float]] = {}
 HEALTH = {'failed': False, 'message': ''}
-NFT = '''table inet dnshijack {
-    set doh4 {
+NFT_SETS = """    set doh4 {
         type ipv4_addr
         elements = { 8.8.8.8, 8.8.4.4, 1.1.1.1, 1.0.0.1, 9.9.9.9, 149.112.112.112,
                      94.140.14.14, 94.140.15.15, 208.67.222.222, 208.67.220.220 }
@@ -548,34 +547,51 @@ NFT = '''table inet dnshijack {
                      2606:4700:4700::1001, 2620:fe::fe, 2620:fe::9, 2a10:50c0::ad1:ff,
                      2a10:50c0::ad2:ff }
     }
-    chain pre {
-        type nat hook prerouting priority dstnat; policy accept;
-        meta l4proto { tcp, udp } th dport 53 redirect to :5353
-        meta l4proto tcp th dport 853 redirect to :8853
+"""
+
+def render_nft(enc):
+    """組裝 nft 規則表:53 攔截為基底;加密段(853/443)由 enc 開關決定。"""
+    if enc:
+        sets = NFT_SETS
+        pre_enc = """        meta l4proto tcp th dport 853 redirect to :8853
         ip daddr @doh4 meta l4proto tcp th dport 443 redirect to :8443
         ip6 daddr @doh6 meta l4proto tcp th dport 443 redirect to :8443
-    }
+"""
+        out_enc = """        oifname != "lo" meta mark != 0x444e53 meta l4proto tcp th dport 853 redirect to :8853
+        oifname != "lo" meta mark != 0x444e53 ip daddr @doh4 meta l4proto tcp th dport 443 redirect to :8443
+"""
+        out6_enc = """        oifname != "lo" meta mark != 0x444e53 meta l4proto tcp th dport 853 redirect to :8853
+        oifname != "lo" meta mark != 0x444e53 ip6 daddr @doh6 meta l4proto tcp th dport 443 redirect to :8443
+"""
+        tcp853 = ""
+    else:
+        sets = ""
+        pre_enc = out_enc = out6_enc = ""
+        tcp853 = "        tcp dport 853 reject with tcp reset\n"
+    return ('table inet dnshijack\nflush table inet dnshijack\ntable inet dnshijack {\n' + sets +
+        """    chain pre {
+        type nat hook prerouting priority dstnat; policy accept;
+        meta l4proto { tcp, udp } th dport 53 redirect to :5353
+""" + pre_enc + """    }
     chain out {
         type nat hook output priority dstnat; policy accept;
         oifname != "lo" meta mark != 0x444e53 meta l4proto { tcp, udp } th dport 53 redirect to :5353
-        oifname != "lo" meta mark != 0x444e53 meta l4proto tcp th dport 853 redirect to :8853
-        oifname != "lo" meta mark != 0x444e53 ip daddr @doh4 meta l4proto tcp th dport 443 redirect to :8443
-    }
+""" + out_enc + """    }
     chain out6 {
         type nat hook output priority dstnat - 1; policy accept;
         oifname != "lo" meta mark != 0x444e53 meta l4proto { tcp, udp } th dport 53 counter dnat ip6 to [::1]:5353
-        oifname != "lo" meta mark != 0x444e53 meta l4proto tcp th dport 853 redirect to :8853
-        oifname != "lo" meta mark != 0x444e53 ip6 daddr @doh6 meta l4proto tcp th dport 443 redirect to :8443
-    }
+""" + out6_enc + """    }
     chain fwd853 {
         type filter hook forward priority 0; policy accept;
-        udp dport 853 drop
+""" + tcp853 + """        udp dport 853 drop
     }
     chain out853 {
         type filter hook output priority 0; policy accept;
-        oifname != "lo" udp dport 853 drop
+""" + (tcp853.replace("        ", "oifname != \"lo\" ", 1) if tcp853 else "") + """oifname != "lo" udp dport 853 drop
     }
-}'''
+}
+""")
+
 
 
 def run(cmd, **kwargs):
@@ -943,14 +959,13 @@ def enable_nft():
             response = s.recv(512)
             if len(response) < 12 or response[:2] != b'\x44\x11' or not response[2] & 0x80:
                 raise ValueError('proxy 健康檢查失敗')
-    if nft_enabled(): return
     if DRY:
         HEALTH['mock_enabled'] = True
         (BASE / 'health-autodisabled').unlink(missing_ok=True)
         HEALTH['message'] = ''
         return
     NFTFILE.parent.mkdir(parents=True, exist_ok=True)
-    atomic(NFTFILE, NFT + '\n')
+    atomic(NFTFILE, render_nft(enc_desired()))
     run(['nft', '-c', '-f', str(NFTFILE)])
     run(['nft', '-f', str(NFTFILE)])
     (BASE / 'health-autodisabled').unlink(missing_ok=True)
@@ -979,10 +994,20 @@ def hijack_desired():
 def set_hijack_desired(on):
     atomic(HIJACK_STATE, 'on\n' if on else 'off\n', 0o600)
 
+ENC_STATE = BASE / 'enc-state'
+
+def enc_desired():
+    """加密 DNS(DoT/DoH)是否啟用:面板開關優先,其次環境變數(預設開)。"""
+    try: return ENC_STATE.read_text(encoding='utf-8').strip() == 'on'
+    except OSError: return os.environ.get('DNSPANEL_ENC', '1') == '1'
+
+def set_enc_desired(on):
+    atomic(ENC_STATE, 'on' if on else 'off', 0o600)
+
 def load_nft_rules():
     """單純載入 nft 規則(不做健康檢查;供自修復用)。"""
     NFTFILE.parent.mkdir(parents=True, exist_ok=True)
-    atomic(NFTFILE, NFT + '\n')
+    atomic(NFTFILE, render_nft(enc_desired()))
     run(['nft', '-c', '-f', str(NFTFILE)])
     run(['nft', '-f', str(NFTFILE)])
 
@@ -1258,7 +1283,6 @@ DOH_HOSTS = {x.strip().lower() for x in os.environ.get('DNSPANEL_DOH_HOSTS', '')
     'dns.alidns.com', 'doh.aliyun.com',
 }
 ENC_STATS = {'dot': 0, 'doh': 0}
-ENC_ENABLED = os.environ.get('DNSPANEL_ENC', '1') == '1'
 _cert_cache: dict[str, tuple[str, str]] = {}
 
 def ensure_ca():
@@ -1491,10 +1515,17 @@ class _EncTCPServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-def start_enc_servers(logger):
+ENC_SERVERS: list = []
+APP_LOGGER = None
+
+def start_enc_servers(logger=None):
     """啟動 DoT(8853)與 DoH(8443)監聽;僅綁 loopback(nft REDIRECT 落點)。"""
-    if not ENC_ENABLED: return []
-    servers = []
+    global APP_LOGGER
+    if logger is not None: APP_LOGGER = logger
+    logger = APP_LOGGER
+    if ENC_SERVERS: return ENC_SERVERS
+    if not enc_desired(): return []
+    servers = ENC_SERVERS
     try:
         ensure_ca()
     except Exception as error:
@@ -1509,6 +1540,14 @@ def start_enc_servers(logger):
         except OSError as error:
             logging.error('加密 DNS 監聽 %d 失敗:%s', port, error)
     return servers
+
+def stop_enc_servers():
+    """停止 DoT/DoH 監聽(開關關閉時)。"""
+    global ENC_SERVERS
+    for srv in ENC_SERVERS:
+        try: srv.shutdown(); srv.server_close()
+        except Exception: pass
+    ENC_SERVERS = []
 
 def status_snapshot(tail_lines=50):
     try: status = nsd_status_text()
@@ -1525,7 +1564,7 @@ def status_snapshot(tail_lines=50):
     return {'nsd': status.strip().splitlines()[-1] if status.strip() else 'unknown', 'nsd_ok': nsd_ok,
             'hijack': enabled, 'health_failed': bool(HEALTH['failed']), 'autodisabled': auto_disabled,
             'message': HEALTH.get('message', ''), 'desired': hijack_desired(),
-            'enc': dict(ENC_STATS),
+            'enc': dict(ENC_STATS), 'enc_enabled': enc_desired(),
             'zones': len(zone_names()), 'cache': cache_stats, 'acl': _acl_spec, 'log': tail}
 
 def layout(body, nav="status", flash=None, flash_kind="info"):
@@ -1566,6 +1605,8 @@ async function refreshStatus(){
       if(hint) hint.textContent = '命中 ' + (s.cache||{}).hits + ' / 未中 ' + (s.cache||{}).misses; }
     const e = document.getElementById('st-enc');
     if(e && s.enc) e.textContent = 'DoT ' + s.enc.dot + ' · DoH ' + s.enc.doh;
+    const eb = document.getElementById('st-enc-badge');
+    if(eb){ eb.textContent = s.enc_enabled ? '已啟用' : '已停用'; eb.className = 'badge ' + (s.enc_enabled ? 'on' : 'off'); }
   }catch(e){}
 }
 setInterval(refreshStatus, 10000);
@@ -1691,7 +1732,9 @@ class Web(BaseHTTPRequestHandler):
                 body += '<div class="grid">'
                 body += '<div class="card stat"><div class="k">自訂區域</div><div class="v" id="st-zones">' + str(snap['zones']) + ' 個</div></div>'
                 body += '<div class="card stat"><div class="k">轉發快取</div><div class="v" id="st-cache">' + str(snap['cache'].get('size', 0)) + ' 條</div><div class="hint" id="st-cache-hint">命中 ' + str(snap['cache'].get('hits', 0)) + ' / 未中 ' + str(snap['cache'].get('misses', 0)) + '</div></div>'
-                body += '<div class="card stat"><div class="k">加密 DNS 攔截</div><div class="v" id="st-enc">DoT ' + str(snap['enc'].get('dot', 0)) + ' · DoH ' + str(snap['enc'].get('doh', 0)) + '</div><div class="hint">CA 下載:<a href="/ca.crt" style="color:var(--acc)">ca.crt</a>(裝入信任庫後加密查詢可解密回答)</div></div>'
+                enc_on = snap.get('enc_enabled', False)
+                enc_form = self.form('/toggle-enc', '<button name="enable" value="' + ('0' if enc_on else '1') + '" class="mini ghost">' + ('停用加密攔截' if enc_on else '啟用加密攔截') + '</button>', session)
+                body += '<div class="card stat"><div class="k">加密 DNS 攔截</div><div class="v"><span class="badge ' + ('on' if enc_on else 'off') + '" id="st-enc-badge">' + ('已啟用' if enc_on else '已停用') + '</span> <span id="st-enc" class="hint">DoT ' + str(snap['enc'].get('dot', 0)) + ' · DoH ' + str(snap['enc'].get('doh', 0)) + '</span></div><div class="hint">' + enc_form + ' CA:<a href="/ca.crt" style="color:var(--acc)">ca.crt</a>(信任後加密查詢可解密回答)</div></div>'
                 body += '</div>'
                 body += '<div class="card">' + f + '<span class="hint">ACL:' + esc(snap['acl']) + ' · 攔截非 loopback 明文 53 埠；DoH(443) 不在範圍。攔截狀態會被記住（重啟/自修復後自動恢復）；首次需手動啟用。</span></div>'
                 body += '<h2>最近查詢 <span class="hint">(10 秒局部刷新)</span> <a href="/log" style="font-size:13px;color:var(--acc)">📜 完整日誌 →</a></h2><pre id="qlog">' + esc('\n'.join(snap['log'])) + '</pre>'
@@ -1759,6 +1802,15 @@ class Web(BaseHTTPRequestHandler):
                         enable_nft(); set_hijack_desired(True)
                     else:
                         disable_nft(); set_hijack_desired(False)
+                elif path == '/toggle-enc':
+                    on = data.get('enable') == '1'
+                    set_enc_desired(on)
+                    if on:
+                        start_enc_servers()
+                        if hijack_desired(): load_nft_rules()
+                    else:
+                        if hijack_desired(): load_nft_rules()
+                        stop_enc_servers()
                 elif path == '/create':
                     create_zone(data.get('zone',''))
                 elif path in ('/record','/delete-record','/edit-record','/soa','/raw-record'):
