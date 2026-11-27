@@ -7,9 +7,6 @@ Intercept all plaintext DNS on a Linux box (host + containers), answer custom zo
 from a built-in NSD instance, forward everything else upstream — with a password-protected
 management panel, response cache and multi-distro installer.
 
-> 中文說明見下方「中文」段落。This is a network-administration tool for machines **you control**
-> (corporate DNS filtering, lab/pentest infrastructure, home lab ad-blocking, DNS testing).
-
 ## Features
 
 - **Transparent interception** — nftables redirect of port 53 (IPv4 + IPv6) into the local proxy.
@@ -98,12 +95,6 @@ systems you own or are authorized to administer. It does not bypass authenticati
 data, or hide itself; it is the same class of software as corporate DNS-filtering appliances.
 Do not point it at third parties.
 
-## 中文
-
-DNS-web — 透明 DNS 攔截面板：攔截本機(含容器)全部明文 53 埠流量,自訂域名由內建 NSD 權威回答,
-其餘轉發上游;附密碼登入的 Web 面板(區域管理、查詢日誌、快取統計、一鍵啟停攔截)。
-支援 Ubuntu/Debian、Alpine、Arch 原生安裝(RHEL/openSUSE 提供套件路徑)與 Docker 模式。
-詳細部署、環境變數與卸載說明見 `README.txt`；完整中文版見 `README.zh-TW.md`。僅用於你擁有或獲授權管理的機器。
 
 ## License
 
