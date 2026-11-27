@@ -1,0 +1,75 @@
+# DNS 攔截面板 — 通用跨系統部署
+# 模式一(預設):docker compose up -d          → 純容器,所有系統
+# 模式二:host 攔截 → docker --profile host up -d → Linux 宿主機 nftables 攔截
+services:
+  nsd:
+    build:
+      context: ./nsd
+      network: host          # 建置走宿主機網路,避開受限/攔截環境的 MTU 與 DNS 問題
+    image: dnspanel-nsd:local
+    container_name: dnspanel-nsd
+    restart: unless-stopped
+    volumes:
+      - ./data/nsd:/etc/nsd                       # zone + include + nsd.conf 與面板容器同路徑
+      - ./data/nsd/nsd.conf:/etc/nsd/nsd.conf:ro  # 單檔唯讀覆蓋(面板不寫 nsd.conf)
+    networks:
+      - dnsnet
+
+  dnspanel:
+    build:
+      context: .
+      network: host
+    image: dnspanel:universal
+    container_name: dnspanel
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9553:9553"   # 面板(僅本機;公網直連請自行改)
+      - "5353:5353/udp"          # proxy — 容器網段的 DNS 入口
+      - "5353:5353/tcp"
+    depends_on:
+      - nsd
+    volumes:
+      - ./data:/data
+      - ./data/nsd:/etc/nsd                       # 與 nsd 容器同路徑:nsd.conf/include/zones
+      - /var/run/docker.sock:/var/run/docker.sock:ro   # 面板經 docker CLI 重啟 nsd 容器(zone reload)
+    networks:
+      - dnsnet
+
+  # 僅 Linux host 模式:攔截宿主機與其上容器的 53 埠 → redirect 到宿主機 5353
+  dnsjailed:
+    image: alpine:3.21
+    container_name: dnspanel-jailed
+    restart: unless-stopped
+    profiles: ["host"]
+    command:
+      - /bin/sh
+      - -c
+      - |
+        apk add --no-cache nftables >/dev/null
+        cat > /tmp/jail.nft <<'EOF'
+        table inet dnshijack {
+          chain pre {
+            type nat hook prerouting priority dstnat; policy accept;
+            meta l4proto { tcp, udp } th dport 53 redirect to :5353
+          }
+          chain out {
+            type nat hook output priority dstnat; policy accept;
+            oifname != "lo" meta mark != 0x444e53 meta l4proto { tcp, udp } th dport 53 redirect to :5353
+          }
+          chain block853 {
+            type filter hook forward priority 0; policy accept;
+            tcp dport 853 reject with tcp reset
+            udp dport 853 drop
+          }
+        }
+        EOF
+        nft -f /tmp/jail.nft
+        echo "host hijack active; sleep forever"
+        sleep infinity
+    cap_add:
+      - NET_ADMIN
+    network_mode: host
+
+networks:
+  dnsnet:
+    driver: bridge
