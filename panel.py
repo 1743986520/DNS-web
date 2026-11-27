@@ -1176,7 +1176,7 @@ def layout(body, nav="status", flash=None, flash_kind="info"):
     fl = '<div class="flash ' + ('err' if flash_kind == 'err' else 'info') + '">' + esc(flash) + '</div>' if flash else ''
     def link(href, key, label):
         return '<a href="' + href + '" class="' + ('on' if nav == key else '') + '">' + label + '</a>'
-    return ('<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>DNS 攔截面板</title>'
+    return ('<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>DNS-web</title>'
             '<style>' + CSS + '</style>'
             '<aside><h1>🛰 DNS 攔截</h1><div class="sub">hijack panel</div>'
             + link('/', 'status', '📊 總覽')
@@ -1251,7 +1251,7 @@ document.querySelectorAll('input[type=password]').forEach(inp=>{
 # login 頁獨立(無側欄)
 def login_page(err=None):
     e = '<div class="flash err">' + esc(err) + '</div>' if err else ''
-    return ('<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>登入 — DNS 攔截面板</title>'
+    return ('<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>登入 — DNS-web</title>'
             '<style>' + CSS + '</style><body><main style="margin:auto;max-width:360px;width:100%">'
             '<div class="card" style="text-align:center;padding:34px"><h1 style="margin:0 0 4px">🛰 DNS 攔截面板</h1>'
             '<div class="hint" style="margin-bottom:20px">輸入密碼以繼續</div>' + e +
