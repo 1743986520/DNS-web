@@ -950,6 +950,103 @@ def record_health_event(message):
     except OSError as error:
         logging.error('寫入健康日誌失敗：%s', error)
 
+# ---------- 攔截狀態記憶與自修復 ----------
+HIJACK_STATE = BASE / 'hijack-state'
+
+def hijack_desired():
+    """使用者是否要求攔截開啟(跨重啟記住;自修復依此自動恢復)。"""
+    try: return HIJACK_STATE.read_text(encoding='utf-8').strip() == 'on'
+    except OSError: return False
+
+def set_hijack_desired(on):
+    atomic(HIJACK_STATE, 'on\n' if on else 'off\n', 0o600)
+
+def load_nft_rules():
+    """單純載入 nft 規則(不做健康檢查;供自修復用)。"""
+    NFTFILE.parent.mkdir(parents=True, exist_ok=True)
+    atomic(NFTFILE, NFT + '\n')
+    run(['nft', '-c', '-f', str(NFTFILE)])
+    run(['nft', '-f', str(NFTFILE)])
+
+def probe_health():
+    """單次探測 proxy 是否回應(2 秒)。"""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(2); s.sendto(health_packet(), ('127.0.0.1', 5353)); data, addr = s.recvfrom(512)
+        return addr[0] == '127.0.0.1' and len(data) >= 12 and data[:2] == b'\x44\x11' and bool(data[2] & 0x80)
+
+PROXY_REF: dict[str, Any] = {'proxy': None, 'zone_dir': '', 'logger': None}
+
+def repair_proxy():
+    """進程內自修復:關閉並重建 proxy 的 sockets/threads(不影響面板其他部分)。"""
+    proxy = PROXY_REF.get('proxy'); zone_dir = PROXY_REF.get('zone_dir'); logger = PROXY_REF.get('logger')
+    if proxy is None or not zone_dir: return False
+    try: proxy.close()
+    except Exception: pass
+    try:
+        try:
+            new = Proxy('::', 5353, zone_dir, logger)
+        except OSError as error:
+            if error.errno not in (socket.EAFNOSUPPORT if hasattr(socket, 'EAFNOSUPPORT') else 97, 97, 10047): raise
+            new = Proxy('0.0.0.0', 5353, zone_dir, logger)
+        new.start()
+        PROXY_REF['proxy'] = new
+        return True
+    except Exception as error:
+        logging.error('proxy 自修復失敗:%s', error)
+        record_health_event('proxy 自修復失敗:%s' % error)
+        return False
+
+def healthcheck():
+    """健康監控 + 自修復階梯:先重建 proxy → 仍失敗才退讓(停用攔截是最後手段)。
+    恢復後若使用者要求攔截(hijack-state=on),會自動把 nft 規則補回去。"""
+    failures = 0
+    repair_streak = 0
+    ensure_retry_at = 0.0
+    while True:
+        try:
+            if not probe_health(): raise ValueError('proxy 未回應健康探測')
+            failures = 0
+            with LOCK: HEALTH['failed'] = False
+            # 一致性自癒:要求攔截但 nft 表缺失(被 flush/重開機)→ 自動補載
+            if (hijack_desired() and not (BASE / 'health-autodisabled').exists()
+                    and not nft_enabled() and time.monotonic() >= ensure_retry_at):
+                try:
+                    load_nft_rules()
+                    HEALTH['message'] = ''
+                    record_health_event('偵測到攔截規則缺失,已自動補載')
+                except Exception as error:
+                    ensure_retry_at = time.monotonic() + 60
+                    record_health_event('自動補載攔截失敗(60 秒後重試):%s' % error)
+        except (OSError, ValueError):
+            failures += 1
+            if failures >= 3:
+                with LOCK:
+                    HEALTH['failed'] = True
+                    # 自修復第 1 步:進程內重建 proxy
+                    repaired = repair_proxy() and probe_health()
+                    if repaired:
+                        HEALTH['failed'] = False
+                        HEALTH['message'] = '健康檢查失敗 → proxy 已自動重建'
+                        record_health_event(HEALTH['message'])
+                        failures = 0; repair_streak = 0
+                    else:
+                        repair_streak += 1
+                        HEALTH['message'] = '自修復失敗(第 %d 次),攔截暫維持原狀' % repair_streak
+                        record_health_event(HEALTH['message'])
+                        # 連續 3 次自修復無效才退讓:停用攔截,避免全機 DNS 指向死代理。
+                        # 狀態記憶保留 on — 健康恢復後會自動把攔截補回來。
+                        if repair_streak >= 3:
+                            try:
+                                was_enabled = nft_enabled()
+                                disable_nft()
+                                if was_enabled:
+                                    atomic(BASE / 'health-autodisabled', '攔截已自動停用(自修復連續失敗)\n', 0o600)
+                                    HEALTH['message'] = '自修復連續失敗,攔截已暫時停用;恢復後會自動重新啟用'
+                                    logging.error(HEALTH['message']); record_health_event(HEALTH['message'])
+                            except Exception as error:
+                                HEALTH['message'] = '自動停用失敗：' + str(error); record_health_event(HEALTH['message'])
+        time.sleep(5)
+
 def session_sweeper():
     """每 5 分鐘清掉過期會話;總量破 1000 時先驅逐最舊,防記憶體慢性成長。"""
     while True:
@@ -964,31 +1061,6 @@ def session_sweeper():
                         SESSIONS.pop(t, None)
         except Exception as error:
             logging.error('會話清理失敗:%s', error)
-
-def healthcheck():
-    failures = 0
-    while True:
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                s.settimeout(2); s.sendto(health_packet(), ('127.0.0.1', 5353)); data, addr = s.recvfrom(512)
-                if addr[0] != '127.0.0.1' or len(data) < 12 or data[:2] != b'\x44\x11' or not data[2] & 0x80: raise ValueError('invalid response')
-            failures = 0
-            with LOCK: HEALTH['failed'] = False
-        except (OSError, ValueError):
-            failures += 1
-            if failures >= 3:
-                with LOCK:
-                    HEALTH['failed'] = True
-                    try:
-                        was_enabled = nft_enabled()
-                        disable_nft()
-                        if was_enabled:
-                            atomic(BASE / 'health-autodisabled', '攔截已自動停用\n', 0o600)
-                            HEALTH['message'] = '攔截已自動停用'
-                            logging.error(HEALTH['message']); record_health_event(HEALTH['message'])
-                    except Exception as e:
-                        HEALTH['message'] = '自動停用失敗：' + str(e); record_health_event(HEALTH['message'])
-        time.sleep(5)
 
 def render_zone(zone, serial, records, soa=None, raw_records=(), auto_ns=True):
     zone = dns_name(zone)
@@ -1170,6 +1242,7 @@ def status_snapshot(tail_lines=50):
     with DNS_CACHE_LOCK: cache_stats = dict(DNS_CACHE_STATS)
     return {'nsd': status.strip().splitlines()[-1] if status.strip() else 'unknown', 'nsd_ok': nsd_ok,
             'hijack': enabled, 'health_failed': bool(HEALTH['failed']), 'autodisabled': auto_disabled,
+            'message': HEALTH.get('message', ''), 'desired': hijack_desired(),
             'zones': len(zone_names()), 'cache': cache_stats, 'acl': _acl_spec, 'log': tail}
 
 def layout(body, nav="status", flash=None, flash_kind="info"):
@@ -1200,6 +1273,8 @@ async function refreshStatus(){
     if(b){ b.textContent = s.hijack?'已啟用':'已停用'; b.className = 'badge ' + (s.hijack?'on':'off'); }
     const h = document.getElementById('st-health');
     if(h){ const bad = s.health_failed||s.autodisabled; h.textContent = bad?'異常':'正常'; h.className = 'v ' + (bad?'bad':'ok'); }
+    const m = document.getElementById('st-msg');
+    if(m) m.textContent = s.message||'';
     const z = document.getElementById('st-zones');
     if(z) z.textContent = s.zones + ' 個';
     const c = document.getElementById('st-cache');
@@ -1317,12 +1392,13 @@ class Web(BaseHTTPRequestHandler):
                 body += '<div class="card stat"><div class="k">DNS 攔截</div><div class="v"><span class="badge ' + ('on' if snap['hijack'] else 'off') + '" id="st-hijack-badge">' + hi + '</span></div></div>'
                 body += '<div class="card stat"><div class="k">健康檢查</div><div class="v ' + ('ok' if not (snap['health_failed'] or snap['autodisabled']) else 'bad') + '" id="st-health">' + ('正常' if not snap['health_failed'] else '異常') + '</div>'
                 if snap['autodisabled']: body += '<div class="hint" style="color:var(--warn)">⚠ 曾因故障自動停用，請重新啟用</div>'
+                body += '<div class="hint" id="st-msg">' + esc(snap.get('message') or '') + '</div>'
                 body += '</div>'
                 body += '<div class="grid">'
                 body += '<div class="card stat"><div class="k">自訂區域</div><div class="v" id="st-zones">' + str(snap['zones']) + ' 個</div></div>'
                 body += '<div class="card stat"><div class="k">轉發快取</div><div class="v" id="st-cache">' + str(snap['cache'].get('size', 0)) + ' 條</div><div class="hint" id="st-cache-hint">命中 ' + str(snap['cache'].get('hits', 0)) + ' / 未中 ' + str(snap['cache'].get('misses', 0)) + '</div></div>'
                 body += '</div>'
-                body += '<div class="card">' + f + '<span class="hint">ACL:' + esc(snap['acl']) + ' · 攔截非 loopback 明文 53 埠；DoH(443) 不在範圍。開機後攔截預設關閉，需手動啟用。</span></div>'
+                body += '<div class="card">' + f + '<span class="hint">ACL:' + esc(snap['acl']) + ' · 攔截非 loopback 明文 53 埠；DoH(443) 不在範圍。攔截狀態會被記住（重啟/自修復後自動恢復）；首次需手動啟用。</span></div>'
                 body += '<h2>最近查詢 <span class="hint">(10 秒局部刷新)</span> <a href="/log" style="font-size:13px;color:var(--acc)">📜 完整日誌 →</a></h2><pre id="qlog">' + esc('\n'.join(snap['log'])) + '</pre>'
                 body += STATUS_JS
             elif path == '/status.json':
@@ -1384,8 +1460,10 @@ class Web(BaseHTTPRequestHandler):
             if not session or not hmac.compare_digest(session['csrf'], data.get('csrf','')): raise ValueError('認證或 CSRF 驗證失敗')
             with LOCK:
                 if path == '/toggle':
-                    if data.get('enable') == '1': enable_nft()
-                    else: disable_nft()
+                    if data.get('enable') == '1':
+                        enable_nft(); set_hijack_desired(True)
+                    else:
+                        disable_nft(); set_hijack_desired(False)
                 elif path == '/create':
                     create_zone(data.get('zone',''))
                 elif path in ('/record','/delete-record','/edit-record','/soa','/raw-record'):
@@ -1443,10 +1521,12 @@ def main():
     if args.watchdog:
         healthcheck()
         return
-    # 攔截規則不存放在 nftables 的開機 include 目錄，避免自動重新啟用。
+    # 攔截規則不存放在 nftables 的開機 include 目錄;但「使用者要求的狀態」會被記住:
+    # 曾啟用過 → 重啟後自動還原攔截(自修復),而不是每次啟動都把它關掉。
     NFTFILE = BASE / 'dnshijack.nft'
-    try: disable_nft()
-    except Exception as e: print('停用舊攔截規則失敗：' + str(e), flush=True); raise
+    if not hijack_desired():
+        try: disable_nft()
+        except Exception as e: print('停用舊攔截規則失敗：' + str(e), flush=True); raise
     logdir = Path(os.environ.get('DNSPANEL_LOGDIR', '/var/log/dnspanel')); logdir.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger('dnsqueries'); logger.setLevel(logging.INFO)
     handler = RotatingFileHandler(logdir / 'queries.log', maxBytes=10*1024*1024, backupCount=1, encoding='utf-8'); handler.setFormatter(logging.Formatter('%(asctime)s %(message)s')); logger.addHandler(handler)
@@ -1456,9 +1536,20 @@ def main():
         if error.errno not in (socket.EAFNOSUPPORT if hasattr(socket, 'EAFNOSUPPORT') else 97, 97, 10047): raise
         proxy = Proxy('0.0.0.0', 5353, str(ZONES), logger)
     proxy.start()
+    PROXY_REF.update(proxy=proxy, zone_dir=str(ZONES), logger=logger)
+    if hijack_desired():
+        try:
+            enable_nft()
+            HEALTH['message'] = '攔截已依上次狀態自動還原'
+            record_health_event(HEALTH['message'])
+        except Exception as e:
+            HEALTH['message'] = '還原攔截失敗(將持續自動重試):' + str(e)
+            record_health_event(HEALTH['message'])
     threading.Thread(target=healthcheck, daemon=True).start()
     threading.Thread(target=session_sweeper, daemon=True).start()
     try: ThreadingHTTPServer((args.listen, 9553), Web).serve_forever()
-    finally: proxy.close()
+    finally:
+        try: PROXY_REF['proxy'].close()
+        except Exception: pass
 
 if __name__ == '__main__': main()

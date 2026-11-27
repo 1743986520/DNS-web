@@ -20,9 +20,11 @@ management panel, response cache and multi-distro installer.
   (first answer wins), zone-file mtime cache.
 - **Web panel** — dark UI, live query log page, partial-refresh dashboard, cache stats,
   password + session management (PBKDF2-310k, CSRF, rate-limited login).
-- **Safety rails** — health-check auto-disable of interception if the proxy dies;
-  source ACL (private ranges by default, never an open resolver); interception is off
-  at boot by design (explicit opt-in).
+- **Self-healing** — the interception state is remembered: once enabled, panel restarts
+  and health self-repair restore it automatically (no manual re-enable). Health failures
+  trigger an in-process proxy rebuild and automatic nft-rule reload first; interception is
+  only paused after repeated failed repairs — and comes back on its own when health recovers.
+  Source ACL stays private-only by default (never an open resolver).
 - **Multi-distro native install** — Ubuntu/Debian (tested), Alpine (tested), Arch (tested),
   RHEL-family & openSUSE (package paths provided), plus a Docker mode fallback.
 
