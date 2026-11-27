@@ -104,3 +104,7 @@ DNS-web — 透明 DNS 攔截面板：攔截本機(含容器)全部明文 53 埠
 ## License
 
 MIT — see `LICENSE`.
+
+## Author
+
+Maintained by **di0x**.
